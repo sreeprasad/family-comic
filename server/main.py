@@ -1,14 +1,16 @@
 import asyncio
 import datetime
 import glob
+import hashlib
 import io
 import itertools
 import json
 import os
 import uuid
+from zoneinfo import ZoneInfo
 
 import google.auth
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google.auth.transport import requests as auth_requests
 from google.cloud import firestore, storage, tasks_v2
@@ -25,6 +27,10 @@ RUNNER_SA = os.environ.get('RUNNER_SA', 'comic-runner@family-comic.iam.gservicea
 SERVICE_URL = os.environ.get('SERVICE_URL', '')
 TASK_TOKEN = os.environ.get('TASK_TOKEN', '')
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
+DAILY_COMICS = int(os.environ.get('DAILY_COMICS', '20'))
+COMICS_PER_VISITOR = int(os.environ.get('COMICS_PER_VISITOR', '2'))
+INTERVIEWS_PER_VISITOR = int(os.environ.get('INTERVIEWS_PER_VISITOR', '5'))
+MESSAGES_PER_INTERVIEW = int(os.environ.get('MESSAGES_PER_INTERVIEW', '25'))
 
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_methods=['*'], allow_headers=['*'])
@@ -35,6 +41,7 @@ bucket = storage.Client(project=PROJECT).bucket(BUCKET)
 tasks = tasks_v2.CloudTasksClient()
 creds, _ = google.auth.default(scopes=['https://www.googleapis.com/auth/cloud-platform'])
 interviews = {}
+message_counts = {}
 
 
 class Message(BaseModel):
@@ -60,6 +67,42 @@ def signed_url(name: str, filename: str = '') -> str:
         response_disposition=f'attachment; filename="{filename}"' if filename else None)
 
 
+def visitor(request: Request) -> str:
+    ip = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
+    if not ip and request.client:
+        ip = request.client.host
+    return hashlib.sha256(f'{TASK_TOKEN}:{ip}'.encode()).hexdigest()[:16]
+
+
+def today() -> str:
+    return datetime.datetime.now(ZoneInfo('America/Los_Angeles')).strftime('%Y-%m-%d')
+
+
+@firestore.transactional
+def take(tx, ref, kind: str, who: str) -> None:
+    snap = ref.get(transaction=tx)
+    d = snap.to_dict() if snap.exists else {}
+    comics = d.get('comics', 0)
+    comics_by = d.get('comics_by', {})
+    interviews_by = d.get('interviews_by', {})
+    if comics >= DAILY_COMICS:
+        raise HTTPException(429, 'Today\'s comics are all used up. Please come back tomorrow.')
+    if comics_by.get(who, 0) >= COMICS_PER_VISITOR:
+        raise HTTPException(429, f'You can make {COMICS_PER_VISITOR} comics a day. Please come back tomorrow.')
+    if kind == 'interview':
+        if interviews_by.get(who, 0) >= INTERVIEWS_PER_VISITOR:
+            raise HTTPException(429, 'Too many interviews today. Please come back tomorrow.')
+        interviews_by[who] = interviews_by.get(who, 0) + 1
+    else:
+        comics += 1
+        comics_by[who] = comics_by.get(who, 0) + 1
+    tx.set(ref, {'comics': comics, 'comics_by': comics_by, 'interviews_by': interviews_by})
+
+
+def use_limit(kind: str, who: str) -> None:
+    take(db.transaction(), db.collection('limits').document(today()), kind, who)
+
+
 def start_comic(interview_id: str, iv: Interview) -> str:
     comic_id = uuid.uuid4().hex[:12]
     db.collection('comics').document(comic_id).set({
@@ -77,6 +120,7 @@ def start_comic(interview_id: str, iv: Interview) -> str:
     }
     tasks.create_task(parent=tasks.queue_path(PROJECT, REGION, QUEUE), task=task)
     interviews.pop(interview_id, None)
+    message_counts.pop(interview_id, None)
     return comic_id
 
 
@@ -113,7 +157,8 @@ def health():
 
 
 @app.post('/interviews')
-async def start_interview(photo: UploadFile = File(...)):
+async def start_interview(request: Request, photo: UploadFile = File(...)):
+    use_limit('interview', visitor(request))
     data = await photo.read()
     if len(data) > MAX_PHOTO_BYTES:
         raise HTTPException(413, 'photo is larger than 10 MB')
@@ -132,13 +177,17 @@ async def start_interview(photo: UploadFile = File(...)):
 
 
 @app.post('/interviews/{interview_id}/messages')
-async def send_message(interview_id: str, body: Message):
+async def send_message(interview_id: str, body: Message, request: Request):
     iv = interviews.get(interview_id)
     if iv is None:
         raise HTTPException(404, 'interview not found or expired; please start again')
+    message_counts[interview_id] = message_counts.get(interview_id, 0) + 1
+    if message_counts[interview_id] > MESSAGES_PER_INTERVIEW:
+        raise HTTPException(429, 'This interview is too long. Please start a new one.')
     reply = await iv.send(body.message[:2000])
     out = {'reply': reply, 'done': iv.done}
     if iv.done:
+        use_limit('comic', visitor(request))
         out['comic_id'] = start_comic(interview_id, iv)
     return out
 
