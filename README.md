@@ -6,6 +6,8 @@ Upload a photo, tell a memory, get a 4-page comic starring the person in the pho
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sreeprasad/family-comic/blob/main/notebooks/family_comic_demo.ipynb)
 
+**Sample:** [sample_comic.pdf](my_story.pdf)
+
 ## How it works
 
 Two agents make the decisions, and tools do the work.
